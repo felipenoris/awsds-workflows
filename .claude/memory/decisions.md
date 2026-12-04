@@ -731,6 +731,31 @@ UTC ("Autorizo push e PR"); PR #30 was merged at 04:27:15 UTC as `8b14f6d`:
   refused**, PR #30 having merged before the applies; such a refusal shows in the task's log at
   run time.
 
+## The `endpoint` rule
+
+AWS-DataScience's Stage 17 step 9.8 (decision 18 (b)) adds `app-ml-endpoint`, a workflow that
+creates a real-time endpoint over the stage's model, invokes it and deletes it inside one run, and
+asks this package for a rule in place of the refusal by name of `SageMakerEndpointOperator` (step
+9.3). An AWS-DataScience session wrote it on 2026-12-04 on the branch `claude/regra-endpoint-operator`;
+its push and pull request wait for the user's word in that session's chat. Its choices:
+
+- **The create path alone.** `operation` absent or `create`, since `update` calls `UpdateEndpoint`,
+  which carries no tags. The create path's own `UpdateEndpoint`, on an endpoint of the name that
+  exists, is the workflow's to prevent: `app-ml-endpoint`'s first task deletes what a failed run left.
+- **No `Model` in the `config`.** The operator calls `CreateModel` without checking the name; the
+  model comes from a Python task before the operator, which no rule reads.
+- **The endpoint on the configuration the task creates**, so the variant and key checks read what
+  the endpoint serves.
+- **Each variant's `InstanceType` from `--instance-type`, and no `ServerlessConfig`.** The
+  boundaries and the `Workloads` SCP refuse `ml.g5.xlarge` and a serverless configuration (read
+  2026-11-24).
+- **`EndpointConfig.KmsKeyId` in both modes**, as a transform's keys: the boundaries ask no volume
+  key of `CreateEndpointConfig` (read 2026-11-24), so the lint and the house rule carry it alone.
+- **The project tag on both requests, in authoring alone.** The promoted mode's `projeto` rule
+  refuses the tag; in a deployment project each request is also authorized as `AddTags` (SUP-267).
+- **`SageMakerEndpointConfigOperator` stays refused by name**: it creates a configuration alone,
+  which only an endpoint uses.
+
 ## Design choices of the first session
 
 Taken by Claude on 2026-10-11 and named in the first PR; each waits on the user's confirmation.
