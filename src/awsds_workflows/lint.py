@@ -30,10 +30,9 @@ As regras, pelo nome que uma recusa traz:
   (``airflow.providers.amazon.aws.``) ou o ``PythonOperator`` ou ``BashOperator`` de
   ``airflow.providers.standard.operators.``; são recusados pelo nome, com o motivo na recusa, os
   de notebook, ``SageMakerNotebookOperator`` e ``SageMakerUnifiedStudioNotebookOperator``,
-  ``SageMakerRegisterModelVersionOperator``, ``SageMakerEndpointOperator`` e
-  ``SageMakerEndpointConfigOperator``, e os do Bedrock que gravam no log da task o que enviam e o
-  que recebem: ``BedrockInvokeModelOperator``, ``BedrockRaGOperator`` e
-  ``BedrockRetrieveOperator``.
+  ``SageMakerRegisterModelVersionOperator``, ``SageMakerEndpointConfigOperator``, e os do Bedrock
+  que gravam no log da task o que enviam e o que recebem: ``BedrockInvokeModelOperator``,
+  ``BedrockRaGOperator`` e ``BedrockRetrieveOperator``.
 - ``limites``: ``retries`` escrito em cada task, entre 0 e 3 (o serviço assume 1); ``retry_delay``
   até 300 s; ``execution_timeout`` e o ``timeout`` de um sensor até 3.600 s, o teto de uma task;
   o arquivo até 50.000 bytes (a cota de uma definição). As grafias ``retry_delay_sec`` e
@@ -64,6 +63,15 @@ As regras, pelo nome que uma recusa traz:
   ``SageMakerModelOperator`` ou o ``Model`` do ``config`` de um ``SageMakerTransformOperator``,
   quando há um, tem ``VpcConfig`` com ``Subnets`` e ``SecurityGroupIds``;
   ``EnableNetworkIsolation`` fica a critério da task.
+- ``endpoint``: um ``SageMakerEndpointOperator`` só cria (``operation`` ausente ou ``create``),
+  porque o caminho ``update`` chama ``UpdateEndpoint`` sem as etiquetas; o ``config`` não leva
+  ``Model``, que o operador criaria sem conferir o nome, e leva ``EndpointConfig`` e
+  ``Endpoint``, o endpoint na configuração que a task cria; cada variante de
+  ``EndpointConfig.ProductionVariants`` tem um ``InstanceType`` da lista pedida, quando há uma, e
+  nenhum ``ServerlessConfig``; ``EndpointConfig.KmsKeyId``, a chave do volume, nos dois modos; e,
+  na autoria, a etiqueta ``AmazonDataZoneProject`` nos ``Tags`` dos dois pedidos. Num endpoint
+  que já existe com o nome, o operador também chama ``UpdateEndpoint``: o workflow apaga o que uma
+  execução que falhou deixou antes da task.
 - ``templates``: o primeiro nome de cada ``{{ }}`` é um dos que o serviço renderiza (``macros``,
   ``ti``, ``task_instance``, ``params``, ``ds``, ``ds_nodash``, ``ts``, ``ts_nodash``), e nenhum
   método é chamado sobre o que uma macro devolveu (laboratório, 2026-10-11).
@@ -169,9 +177,6 @@ _REFUSED_OPERATORS = {
     "SageMakerRegisterModelVersionOperator": "cria o grupo em que registra "
     "(CreateModelPackageGroup) antes da versão, e sem a permissão de criar grupos falha mesmo "
     "num grupo que já existe; registre a versão com boto3 numa task Python",
-    "SageMakerEndpointOperator": "cria o modelo e a configuração que o config traz sem conferir "
-    "os nomes e, num endpoint que já existe, chama UpdateEndpoint sem as etiquetas; o lint não "
-    "lê o pedido dele",
     "SageMakerEndpointConfigOperator": "cria a configuração de um endpoint "
     "(CreateEndpointConfig), que só um endpoint usa, e o lint não lê o pedido dele",
     "BedrockInvokeModelOperator": "grava no log da task o prompt e a resposta do modelo, e o "
@@ -215,6 +220,8 @@ _PROMOTED_PATTERNS = [
     (re.compile(r"\bdatazone-[a-z0-9]+-dev\b"), "um prefixo datazone-<projeto>-dev"),
 ]
 
+# A etiqueta com que o papel de um projeto cria um recurso que ele mesmo pode ler e apagar.
+_PROJECT_TAG_KEY = "AmazonDataZoneProject"
 # As chaves que nomeiam a imagem de um job: a de processamento e a de treinamento.
 _IMAGE_KEYS = ("ImageUri", "TrainingImage")
 # O prefixo do bucket de outputs onde um treinamento promovido grava o modelo.
@@ -273,7 +280,7 @@ class Finding:
     rule: str
     """[public] O nome da regra, um dos da lista do módulo: ``forma``, ``projeto``, ``datas``,
     ``operador``, ``limites``, ``imagem``, ``job``, ``treino``, ``transformacao``, ``modelo``,
-    ``templates``, ``codigo``, ``glue`` ou ``manifest``."""
+    ``endpoint``, ``templates``, ``codigo``, ``glue`` ou ``manifest``."""
 
     message: str
     """[public] O motivo, numa linha, com a task ou a linha em que a regra falhou."""
@@ -398,6 +405,7 @@ def lint_definition(
         findings.extend(_check_training(definition, task_name, task, promoted, instance_types))
         findings.extend(_check_transform(definition, task_name, task, instance_types))
         findings.extend(_check_model(definition, task_name, task))
+        findings.extend(_check_endpoint(definition, task_name, task, promoted, instance_types))
         findings.extend(_check_code_input(definition, task_name, task, allowed))
         findings.extend(_check_glue(definition, task_name, task, allowed))
         if promoted:
@@ -1023,6 +1031,120 @@ def _check_model_request(
             message = f"task {task_name}: {where}VpcConfig.{key} ausente ou vazio"
             findings.append(Finding(path, "modelo", message))
     return findings
+
+
+def _check_endpoint(
+    definition: _Definition,
+    task_name: str,
+    task: dict[str, Any],
+    promoted: bool,
+    instance_types: Sequence[str],
+) -> list[Finding]:
+    """[private] O ``config`` de um ``SageMakerEndpointOperator``, pela regra ``endpoint``: só a
+    criação, sem ``Model``, a configuração e o endpoint nela, as variantes e a chave do volume e,
+    na autoria, a etiqueta do projeto nos dois pedidos."""
+    if not _is_operator(task, "SageMakerEndpointOperator"):
+        return []
+    path = definition.path
+    config = task.get("config")
+    if not isinstance(config, dict):
+        message = f"task {task_name}: sem config, as chamadas CreateEndpointConfig e CreateEndpoint"
+        return [Finding(path, "endpoint", message)]
+
+    findings: list[Finding] = []
+    # O caminho update chama UpdateEndpoint, que não leva as etiquetas.
+    operation = task.get("operation", "create")
+    if operation != "create":
+        message = (
+            f"task {task_name}: operation {operation!r}; só create, porque UpdateEndpoint não "
+            "leva as etiquetas"
+        )
+        findings.append(Finding(path, "endpoint", message))
+    # Com um Model, o operador chama CreateModel sem conferir o nome.
+    if "Model" in config:
+        message = (
+            f"task {task_name}: config com Model, que o operador cria sem conferir o nome; crie o "
+            "modelo numa task anterior"
+        )
+        findings.append(Finding(path, "endpoint", message))
+
+    endpoint_config = _mapping_at(config, "EndpointConfig")
+    endpoint = _mapping_at(config, "Endpoint")
+    if not endpoint_config or not endpoint:
+        message = f"task {task_name}: o config leva EndpointConfig e Endpoint"
+        findings.append(Finding(path, "endpoint", message))
+        return findings
+
+    # O endpoint usa a configuração que a task cria, a que as outras conferências leem.
+    config_name = endpoint_config.get("EndpointConfigName")
+    if not config_name or endpoint.get("EndpointConfigName") != config_name:
+        message = (
+            f"task {task_name}: Endpoint.EndpointConfigName não é o "
+            "EndpointConfig.EndpointConfigName da task"
+        )
+        findings.append(Finding(path, "endpoint", message))
+
+    variants = endpoint_config.get("ProductionVariants")
+    if not _is_nonempty_list(variants):
+        message = f"task {task_name}: EndpointConfig.ProductionVariants ausente ou vazio"
+        findings.append(Finding(path, "endpoint", message))
+    else:
+        for index, variant in enumerate(variants):
+            findings.extend(
+                _check_endpoint_variant(path, task_name, index, variant, instance_types)
+            )
+
+    if not endpoint_config.get("KmsKeyId"):
+        message = f"task {task_name}: EndpointConfig.KmsKeyId ausente, a chave do volume"
+        findings.append(Finding(path, "endpoint", message))
+
+    # Na cópia promovida a regra projeto recusa a etiqueta; na autoria, os dois pedidos a levam.
+    if not promoted:
+        for where, request in (("EndpointConfig", endpoint_config), ("Endpoint", endpoint)):
+            if not _carries_project_tag(request):
+                message = f"task {task_name}: {where}.Tags sem a etiqueta {_PROJECT_TAG_KEY}"
+                findings.append(Finding(path, "endpoint", message))
+    return findings
+
+
+def _check_endpoint_variant(
+    path: Path,
+    task_name: str,
+    index: int,
+    variant: Any,
+    instance_types: Sequence[str],
+) -> list[Finding]:
+    """[private] Uma variante de ``EndpointConfig.ProductionVariants``: um ``InstanceType`` da
+    lista pedida, quando há uma, e nenhum ``ServerlessConfig``."""
+    where = f"EndpointConfig.ProductionVariants[{index}]"
+    if not isinstance(variant, dict):
+        return [Finding(path, "endpoint", f"task {task_name}: {where} não é um mapeamento")]
+
+    findings: list[Finding] = []
+    if "ServerlessConfig" in variant:
+        message = f"task {task_name}: {where}.ServerlessConfig; o endpoint roda numa instância"
+        findings.append(Finding(path, "endpoint", message))
+    instance_type = variant.get("InstanceType")
+    if instance_types and instance_type not in instance_types:
+        message = (
+            f"task {task_name}: {where}.InstanceType {instance_type} fora de "
+            f"{', '.join(instance_types)}"
+        )
+        findings.append(Finding(path, "endpoint", message))
+    return findings
+
+
+def _carries_project_tag(
+    request: dict[str, Any],
+) -> bool:
+    """[private] Se os ``Tags`` do pedido têm a chave ``AmazonDataZoneProject``."""
+    tags = request.get("Tags")
+    if not isinstance(tags, list):
+        return False
+    for tag in tags:
+        if isinstance(tag, dict) and tag.get("Key") == _PROJECT_TAG_KEY:
+            return True
+    return False
 
 
 def _bucket_of(

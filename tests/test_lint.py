@@ -491,7 +491,6 @@ def test_the_native_notebook_sensor_passes(
             "sagemaker.SageMakerRegisterModelVersionOperator",
             "cria o grupo em que registra (CreateModelPackageGroup) antes da versão",
         ),
-        ("sagemaker.SageMakerEndpointOperator", "chama UpdateEndpoint sem as etiquetas"),
         (
             "sagemaker.SageMakerEndpointConfigOperator",
             "cria a configuração de um endpoint (CreateEndpointConfig)",
@@ -517,8 +516,8 @@ def test_an_operator_refused_by_name_fails_with_its_reason(
     operator: str,
     reason: str,
 ) -> None:
-    """O operador que registra uma versão criando o grupo, os que criam um endpoint ou a
-    configuração dele e os do Bedrock que gravam no log da task o que enviam e o que recebem são
+    """O operador que registra uma versão criando o grupo, o que cria a configuração de um
+    endpoint sozinha e os do Bedrock que gravam no log da task o que enviam e o que recebem são
     recusados pelo nome, com o motivo."""
     task = {"operator": f"airflow.providers.amazon.aws.operators.{operator}", "retries": 0}
     findings = lint_tasks(tmp_path, {"run": task})
@@ -2129,3 +2128,159 @@ def test_a_model_task_without_isolation_passes_the_model_rule(
     else:
         config["EnableNetworkIsolation"] = value
     assert lint_tasks(tmp_path, {"model": task}) == []
+
+
+def endpoint_config() -> dict[str, Any]:
+    """O ``config`` de uma task de endpoint: a configuração, uma instância ``ml.m5.large`` com o
+    volume sob a chave do projeto, e o endpoint nela, sobre um modelo que uma task anterior criou,
+    os dois com a etiqueta do projeto."""
+    tags = [{"Key": "AmazonDataZoneProject", "Value": "{proj.id}"}]
+    return {
+        "EndpointConfig": {
+            "EndpointConfigName": "meu-endpoint-{proj.id}",
+            "ProductionVariants": [
+                {
+                    "VariantName": "AllTraffic",
+                    "ModelName": "meu-endpoint-{proj.id}",
+                    "InstanceType": "ml.m5.large",
+                    "InitialInstanceCount": 1,
+                }
+            ],
+            "KmsKeyId": "{env.PROJECT_KEY_ARN}",
+            "Tags": tags,
+        },
+        "Endpoint": {
+            "EndpointName": "meu-endpoint-{proj.id}",
+            "EndpointConfigName": "meu-endpoint-{proj.id}",
+            "Tags": list(tags),
+        },
+    }
+
+
+def endpoint_task() -> dict[str, Any]:
+    """Uma task ``SageMakerEndpointOperator`` que passa na autoria."""
+    return {
+        "operator": "airflow.providers.amazon.aws.operators.sagemaker.SageMakerEndpointOperator",
+        "operation": "create",
+        "wait_for_completion": True,
+        "max_ingestion_time": 3000,
+        "retries": 0,
+        "config": endpoint_config(),
+    }
+
+
+def test_an_endpoint_task_passes_in_authoring(
+    tmp_path: Path,
+) -> None:
+    """Uma task de endpoint sem ``Model``, com a chave e as etiquetas, passa com a lista de
+    tipos."""
+    findings = lint_tasks(tmp_path, {"create": endpoint_task()}, instance_types=["ml.m5.large"])
+    assert findings == []
+
+
+def test_an_endpoint_task_without_operation_creates_and_passes(
+    tmp_path: Path,
+) -> None:
+    """Sem ``operation``, o operador cria, o padrão dele."""
+    task = endpoint_task()
+    task.pop("operation")
+    assert lint_tasks(tmp_path, {"create": task}) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (
+            lambda task: task.update(operation="update"),
+            "operation 'update'; só create, porque UpdateEndpoint não leva as etiquetas",
+        ),
+        (
+            lambda task: task["config"].update(Model={"ModelName": "meu-endpoint-{proj.id}"}),
+            "config com Model, que o operador cria sem conferir o nome",
+        ),
+        (
+            lambda task: task["config"]["Endpoint"].update(EndpointConfigName="outra"),
+            "Endpoint.EndpointConfigName não é o EndpointConfig.EndpointConfigName da task",
+        ),
+        (
+            lambda task: task["config"]["EndpointConfig"].update(ProductionVariants=[]),
+            "EndpointConfig.ProductionVariants ausente ou vazio",
+        ),
+        (
+            lambda task: task["config"]["EndpointConfig"]["ProductionVariants"][0].update(
+                InstanceType="ml.g5.xlarge"
+            ),
+            "EndpointConfig.ProductionVariants[0].InstanceType ml.g5.xlarge fora de ml.m5.large",
+        ),
+        (
+            lambda task: task["config"]["EndpointConfig"].pop("KmsKeyId"),
+            "EndpointConfig.KmsKeyId ausente, a chave do volume",
+        ),
+        (
+            lambda task: task["config"]["EndpointConfig"].pop("Tags"),
+            "EndpointConfig.Tags sem a etiqueta AmazonDataZoneProject",
+        ),
+        (
+            lambda task: task["config"]["Endpoint"].update(Tags=[{"Key": "x", "Value": "y"}]),
+            "Endpoint.Tags sem a etiqueta AmazonDataZoneProject",
+        ),
+    ],
+)
+def test_an_endpoint_task_that_breaks_one_clause_fails_the_endpoint_rule(
+    tmp_path: Path,
+    change: Any,
+    expected: str,
+) -> None:
+    """Cada cláusula da regra ``endpoint`` recusa sozinha, com a task e a chave na recusa."""
+    task = endpoint_task()
+    change(task)
+    findings = lint_tasks(tmp_path, {"create": task}, instance_types=["ml.m5.large"])
+    assert rules_of(findings) == ["endpoint"]
+    assert findings[0].message.startswith("task create: ")
+    assert expected in findings[0].message
+
+
+def test_a_serverless_endpoint_fails_the_endpoint_rule(
+    tmp_path: Path,
+) -> None:
+    """Uma variante ``ServerlessConfig`` é recusada, com ou sem a lista de tipos."""
+    task = endpoint_task()
+    variant = task["config"]["EndpointConfig"]["ProductionVariants"][0]
+    variant.pop("InstanceType")
+    variant["ServerlessConfig"] = {"MemorySizeInMB": 2048, "MaxConcurrency": 1}
+    findings = lint_tasks(tmp_path, {"create": task})
+    assert rules_of(findings) == ["endpoint"]
+    assert "ProductionVariants[0].ServerlessConfig" in findings[0].message
+
+
+def test_an_endpoint_task_without_both_requests_fails_the_endpoint_rule(
+    tmp_path: Path,
+) -> None:
+    """Sem ``config`` ou sem um dos dois pedidos, a regra recusa e não lê o resto."""
+    without_config = endpoint_task()
+    without_config.pop("config")
+    without_endpoint = endpoint_task()
+    without_endpoint["config"].pop("Endpoint")
+    findings = lint_tasks(tmp_path, {"a": without_config, "b": without_endpoint})
+    assert rules_of(findings) == ["endpoint", "endpoint"]
+    assert "sem config, as chamadas CreateEndpointConfig e CreateEndpoint" in findings[0].message
+    assert "o config leva EndpointConfig e Endpoint" in findings[1].message
+
+
+def test_a_promoted_endpoint_task_passes_without_the_project_tag(
+    tmp_path: Path,
+) -> None:
+    """Na cópia promovida, a regra ``projeto`` recusa a etiqueta, e a regra ``endpoint`` não a
+    pede."""
+    task = endpoint_task()
+    config = task["config"]
+    for request in (config["EndpointConfig"], config["Endpoint"]):
+        request.pop("Tags")
+    config["EndpointConfig"]["EndpointConfigName"] = "meu-endpoint"
+    config["EndpointConfig"]["ProductionVariants"][0]["ModelName"] = "meu-modelo"
+    config["EndpointConfig"]["KmsKeyId"] = (
+        "arn:aws:kms:us-west-2:111122223333:key/11111111-2222-3333-4444-555555555555"
+    )
+    config["Endpoint"]["EndpointName"] = "meu-endpoint"
+    config["Endpoint"]["EndpointConfigName"] = "meu-endpoint"
+    assert lint_tasks(tmp_path, {"create": task}, promoted=True) == []
